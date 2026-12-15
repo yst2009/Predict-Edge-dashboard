@@ -24,10 +24,15 @@ function InteractiveSeriesChart({
   decimals = 1,
   avgValue,
   peakValue,
+  footer = null,
   t,
 }) {
   const gradId = useId();
   const [hoverIdx, setHoverIdx] = useState(null);
+
+  useEffect(() => {
+    setHoverIdx(null);
+  }, [points]);
 
   const width = 560;
   const height = 210;
@@ -120,13 +125,27 @@ function InteractiveSeriesChart({
 
         {active && (
           <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-end dark:border-slate-700 dark:bg-[#0B1120]">
-            <p className="font-mono-num text-xs font-bold" style={{ color }}>
-              {active.val.toFixed(decimals)} {unit}
-            </p>
+            <div className="flex items-center justify-end gap-1.5">
+              <p className="font-mono-num text-xs font-bold" style={{ color }}>
+                {active.val.toFixed(decimals)} {unit}
+              </p>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                  String(active.point.mode).toLowerCase() === 'danger'
+                    ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                    : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                }`}
+              >
+                {String(active.point.mode).toLowerCase() === 'danger' ? t.badgeDanger : t.badgeSafe}
+              </span>
+            </div>
             <p className="text-[10px] text-slate-500 dark:text-slate-400">
               {active.point.label}
               {peakKey && active.point[peakKey] !== active.val
                 ? ` • ${t.chartPeak}: ${Number(active.point[peakKey]).toFixed(decimals)}`
+                : ''}
+              {active.point.eventCount > 1
+                ? ` • ${active.point.safeCount}/${active.point.dangerCount}`
                 : ''}
             </p>
           </div>
@@ -251,6 +270,7 @@ function InteractiveSeriesChart({
           </svg>
         </div>
       )}
+      {footer}
     </div>
   );
 }
@@ -259,25 +279,38 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
   const [range, setRange] = useState('24h'); // '24h' | '1m' | '3m'
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
 
   const machineOptions = machines
     .map((m) => m.supabaseMachine || m.name)
     .filter((v, i, arr) => v && arr.indexOf(v) === i);
 
-  const activeMachine = selectedMachineName || machineOptions[0] || 'Motor_01';
+  const activeMachine =
+    (selectedMachineName && machineOptions.includes(selectedMachineName)
+      ? selectedMachineName
+      : machineOptions[0]) || 'Motor_01';
 
   const loadHistory = useCallback(async () => {
     if (!activeMachine) return;
     setLoading(true);
+    setError('');
     try {
       const res = await api.getTelemetryHistory(activeMachine, range);
+      console.info('[TelemetryCharts]', {
+        machine: activeMachine,
+        range,
+        source: res.source,
+        points: res.points?.length ?? 0,
+        diagnostics: res.diagnostics,
+      });
       setData(res);
-    } catch {
-      // ignore transient errors
+    } catch (err) {
+      console.error('[TelemetryCharts] failed:', err);
+      setError(err.message || t.errorGeneric);
     } finally {
       setLoading(false);
     }
-  }, [activeMachine, range]);
+  }, [activeMachine, range, t.errorGeneric]);
 
   useEffect(() => {
     loadHistory();
@@ -313,7 +346,9 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">{t.chartsTitle}</h2>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-700 ring-1 ring-cyan-500/30 dark:text-cyan-300">
               <Database className="h-3 w-3" />
-              <span>{t.supabaseLiveTag}</span>
+              <span>
+                {data?.source === 'sample' ? t.sampleFallbackTag : t.supabaseLiveTag}
+              </span>
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">{t.chartsSubtitle}</p>
@@ -369,7 +404,39 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
         </div>
       </div>
 
+      {/* Diagnostic Status Strip */}
+      {data?.diagnostics && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3.5 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-[#0B1120]/70 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-block h-2 w-2 rounded-full ${
+                data.diagnostics.supabaseOk ? 'bg-emerald-500' : 'bg-rose-500'
+              }`}
+            />
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              {data.diagnostics.supabaseOk ? 'Supabase Read OK' : 'Supabase Read Failed'}
+            </span>
+            <span>•</span>
+            <span className="font-mono-num">
+              table={data.diagnostics.table} | machine={data.diagnostics.machineFilter} |
+              supabaseRows={data.diagnostics.supabaseRowCount} | chartPoints=
+              {data.diagnostics.pointsReturned}
+            </span>
+          </div>
+          {data.diagnostics.fallbackReason && (
+            <span className="text-amber-600 dark:text-amber-400">
+              {data.diagnostics.fallbackReason}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Period Summary KPIs */}
+      {error && (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-600 dark:text-rose-300">
+          {error}
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="rounded-2xl border border-slate-200/80 bg-white/80 p-3.5 dark:border-slate-800 dark:bg-[#111827]/80">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -473,6 +540,32 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
             decimals={1}
             avgValue={summary.avgRisk}
             peakValue={Math.max(...points.map((p) => Number(p.riskScore || 0)), 0)}
+            footer={
+              summary.totalEvents > 0 ? (
+                <div className="mt-2.5 space-y-1 border-t border-slate-100 pt-2.5 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-[11px] font-medium">
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      {t.badgeSafe}: {summary.safeCount} (
+                      {Math.round((summary.safeCount / summary.totalEvents) * 100)}%)
+                    </span>
+                    <span className="text-rose-600 dark:text-rose-400">
+                      {t.badgeDanger}: {summary.dangerCount} (
+                      {Math.round((summary.dangerCount / summary.totalEvents) * 100)}%)
+                    </span>
+                  </div>
+                  <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    <div
+                      className="bg-emerald-500 transition-all"
+                      style={{ width: `${(summary.safeCount / summary.totalEvents) * 100}%` }}
+                    />
+                    <div
+                      className="bg-rose-500 transition-all"
+                      style={{ width: `${(summary.dangerCount / summary.totalEvents) * 100}%` }}
+                    />
+                  </div>
+                </div>
+              ) : null
+            }
             t={t}
           />
         </div>

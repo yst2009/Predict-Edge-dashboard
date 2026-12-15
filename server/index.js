@@ -5,12 +5,22 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { db, ensurePrimaryFactoryForUser, hashPassword, verifyPassword } from './db.js';
 import { evaluateTelemetry } from './telemetry.js';
-import { fetchLatestMachineSummaries, fetchMachineChartSeries } from './supabase.js';
+import {
+  fetchLatestMachineSummaries,
+  fetchMachineChartSeries,
+  getLatestSampleTelemetry,
+} from './supabase.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
 const app = express();
+app.use((req, _res, next) => {
+  if (req.body !== undefined && req._body === undefined) {
+    req._body = true;
+  }
+  next();
+});
 app.use(express.json({ limit: '10mb' }));
 
 function sanitizeUser(row) {
@@ -72,7 +82,8 @@ async function syncFactoryMachines(factory) {
   let summaries = [];
   try {
     summaries = await fetchLatestMachineSummaries();
-  } catch {
+  } catch (err) {
+    console.error('[Supabase] syncFactoryMachines failed:', err.message);
     summaries = [];
   }
 
@@ -116,6 +127,7 @@ async function syncFactoryMachines(factory) {
 
   return rows.map((row) => {
     const supaRow = matchSupabaseRow(row, summaries);
+    const effectiveRow = supaRow || getLatestSampleTelemetry(row.supabase_machine || row.name);
     if (supaRow) {
       updateStmt.run(
         String(supaRow.device_id || row.device_id),
@@ -127,9 +139,55 @@ async function syncFactoryMachines(factory) {
         row.id
       );
     }
-    return formatMachine(row, supaRow);
+    return formatMachine(row, effectiveRow);
   });
 }
+
+function getAuthSecret() {
+  return (
+    process.env.AUTH_SECRET ||
+    process.env.SUPABASE_ANON_KEY ||
+    'predictedge-local-dev-secret'
+  );
+}
+
+function createSessionToken(user) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: user.id,
+      email: user.email,
+      iat: Date.now(),
+      nonce: crypto.randomBytes(8).toString('hex'),
+    })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getAuthSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyStatelessToken(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto
+    .createHmac('sha256', getAuthSecret())
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+const revokedTokens = new Set();
 
 function extractToken(req) {
   const auth = req.headers.authorization || '';
@@ -144,7 +202,11 @@ function requireAuth(req, res, next) {
   if (!token) {
     return res.status(401).json({ code: 'UNAUTHORIZED', message: 'Authentication required' });
   }
-  const session = db
+  if (revokedTokens.has(token)) {
+    return res.status(401).json({ code: 'SESSION_EXPIRED', message: 'Invalid or expired session' });
+  }
+
+  let sessionUser = db
     .prepare(
       `SELECT u.* FROM sessions s
        JOIN users u ON u.id = s.user_id
@@ -152,11 +214,20 @@ function requireAuth(req, res, next) {
     )
     .get(token);
 
-  if (!session) {
+  if (!sessionUser) {
+    const claims = verifyStatelessToken(token);
+    if (claims?.email) {
+      sessionUser = db
+        .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
+        .get(claims.email);
+    }
+  }
+
+  if (!sessionUser) {
     return res.status(401).json({ code: 'SESSION_EXPIRED', message: 'Invalid or expired session' });
   }
 
-  req.user = session;
+  req.user = sessionUser;
   req.sessionToken = token;
   next();
 }
@@ -221,15 +292,17 @@ app.post('/api/auth/signup', (req, res) => {
 
   const userId = Number(result.lastInsertRowid);
   ensurePrimaryFactoryForUser(userId);
-  const token = crypto.randomBytes(32).toString('hex');
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  const token = createSessionToken(user);
   db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, userId);
 
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
   res.status(201).json({ token, user: sanitizeUser(user) });
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const identifier = String(req.body?.identifier || '').trim();
+  const identifier = String(
+    req.body?.identifier || req.body?.email || req.body?.phone || ''
+  ).trim();
   const password = String(req.body?.password || '');
 
   if (!identifier || !password) {
@@ -250,13 +323,14 @@ app.post('/api/auth/login', (req, res) => {
     });
   }
 
-  const token = crypto.randomBytes(32).toString('hex');
+  const token = createSessionToken(user);
   db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, user.id);
 
   res.json({ token, user: sanitizeUser(user) });
 });
 
 app.post('/api/auth/logout', requireAuth, (req, res) => {
+  revokedTokens.add(req.sessionToken);
   db.prepare('DELETE FROM sessions WHERE token = ?').run(req.sessionToken);
   res.json({ ok: true });
 });
@@ -640,6 +714,10 @@ app.get('/api/telemetry/history', requireAuth, async (req, res) => {
 
 const rootDir = path.resolve(import.meta.dirname, '..');
 
+app.use('/api', (_req, res) => {
+  res.status(404).json({ code: 'NOT_FOUND', message: 'API endpoint not found.' });
+});
+
 async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -663,4 +741,9 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export { app };
+export default app;

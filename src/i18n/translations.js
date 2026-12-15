@@ -148,11 +148,11 @@ export const translations = {
 
     // Telemetry Charts
     chartsTitle: 'Telemetry Analytics & Historical Charts',
-    chartsSubtitle: 'Real sensor history fetched live from Supabase database',
+    chartsSubtitle: 'Temperature, vibration, current, and risk/status trends across timeframes',
     chartMachineLabel: 'Chart Machine',
-    range24h: 'Last 24 Hours',
-    range1m: 'Last Month',
-    range3m: 'Last 3 Months',
+    range24h: 'Last Day (24h)',
+    range1m: 'Last Month (30d)',
+    range3m: 'Last 3 Months (90d)',
     chartTotalReadings: 'Readings',
     chartSafeEvents: 'Safe Events',
     chartDangerEvents: 'Danger Events',
@@ -160,11 +160,12 @@ export const translations = {
     chartTempTitle: 'Temperature Trend',
     chartVibTitle: 'Vibration Trend',
     chartCurrTitle: 'Current Draw Trend',
-    chartRiskTitle: 'AI Risk Score Trend',
+    chartRiskTitle: 'Risk Score & Status Trend',
     chartAvg: 'Avg',
     chartPeak: 'Peak',
     chartNoData: 'No telemetry records found in this timeframe.',
     supabaseLiveTag: 'Supabase Live DB',
+    sampleFallbackTag: 'Sample Historical Feed',
     riskLabel: 'Risk',
 
     // Account Page
@@ -335,11 +336,11 @@ export const translations = {
 
     // Telemetry Charts
     chartsTitle: 'الرسوم البيانية وتحليل القراءات التاريخية',
-    chartsSubtitle: 'بيانات الحساسات الحقيقية مباشرة من قاعدة بيانات Supabase',
+    chartsSubtitle: 'اتجاهات الحرارة والاهتزاز والتيار ومؤشر المخاطر والحالة عبر الفترات الزمنية',
     chartMachineLabel: 'الآلة المعروضة',
-    range24h: 'آخر 24 ساعة',
-    range1m: 'آخر شهر',
-    range3m: 'آخر 3 شهور',
+    range24h: 'آخر يوم (24 ساعة)',
+    range1m: 'آخر شهر (30 يوم)',
+    range3m: 'آخر 3 شهور (90 يوم)',
     chartTotalReadings: 'عدد القراءات',
     chartSafeEvents: 'قراءات آمنة',
     chartDangerEvents: 'حالات خطر',
@@ -347,11 +348,12 @@ export const translations = {
     chartTempTitle: 'مؤشر درجة الحرارة',
     chartVibTitle: 'مؤشر الاهتزاز',
     chartCurrTitle: 'مؤشر التيار الكهربائي',
-    chartRiskTitle: 'مؤشر خطورة الأعطال',
+    chartRiskTitle: 'مؤشر المخاطر والحالة',
     chartAvg: 'المتوسط',
     chartPeak: 'الذروة',
     chartNoData: 'لا توجد قراءات مسجلة في هذه الفترة الزمنية.',
     supabaseLiveTag: 'قاعدة بيانات Supabase مباشرة',
+    sampleFallbackTag: 'بيانات تاريخية تجريبية',
     riskLabel: 'الخطورة',
 
     // Account Page

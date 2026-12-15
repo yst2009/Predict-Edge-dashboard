@@ -22,6 +22,7 @@ import {
 import { api } from '../lib/api';
 import Breadcrumb from './Breadcrumb';
 import QrScannerModal from './QrScannerModal';
+import TelemetryCharts from './TelemetryCharts';
 
 function MetricBadge({ status, t }) {
   const isSafe = status === 'Safe';
@@ -90,6 +91,10 @@ export default function DashboardPage({
   const [editingId, setEditingId] = useState(null);
   const [editingName, setEditingName] = useState('');
 
+  // Selected machine for telemetry charts & manual chart refresh trigger
+  const [selectedChartMachine, setSelectedChartMachine] = useState('');
+  const [chartRefreshKey, setChartRefreshKey] = useState(0);
+
   const loadMachines = useCallback(async () => {
     if (!selectedFactoryId) {
       setMachines([]);
@@ -102,6 +107,7 @@ export default function DashboardPage({
       setActiveFactory(data.factory);
       setMachines(data.machines);
       setLastUpdated(new Date());
+      setChartRefreshKey((k) => k + 1);
     } finally {
       setLoading(false);
     }
@@ -111,13 +117,16 @@ export default function DashboardPage({
     loadMachines();
   }, [loadMachines]);
 
-  const triggerTelemetryTick = useCallback(async () => {
+  const triggerTelemetryTick = useCallback(async (refreshCharts = false) => {
     if (!selectedFactoryId || ticking) return;
     setTicking(true);
     try {
       const data = await api.tickTelemetry(selectedFactoryId);
       setMachines(data.machines);
       setLastUpdated(new Date());
+      if (refreshCharts) {
+        setChartRefreshKey((k) => k + 1);
+      }
       onRefreshFactories();
     } catch {
       // ignore transient tick errors
@@ -246,7 +255,7 @@ export default function DashboardPage({
 
             <button
               type="button"
-              onClick={triggerTelemetryTick}
+              onClick={() => triggerTelemetryTick(true)}
               disabled={ticking}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:border-cyan-500/40 hover:text-cyan-600 dark:border-slate-700 dark:bg-[#0B1120] dark:text-slate-200 dark:hover:text-cyan-400"
             >
@@ -398,10 +407,18 @@ export default function DashboardPage({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {machines.map((m) => (
+                    {machines.map((m) => {
+                      const machineChartKey = m.supabaseMachine || m.name;
+                      const isChartSelected =
+                        (selectedChartMachine || machines[0]?.supabaseMachine || machines[0]?.name) ===
+                        machineChartKey;
+                      return (
                       <tr
                         key={m.id}
-                        className="group transition-colors hover:bg-slate-50/90 dark:hover:bg-slate-800/35"
+                        onClick={() => setSelectedChartMachine(machineChartKey)}
+                        className={`group cursor-pointer transition-colors hover:bg-slate-50/90 dark:hover:bg-slate-800/35 ${
+                          isChartSelected ? 'bg-cyan-500/[0.04]' : ''
+                        }`}
                       >
                         {/* 1. Machine Name + quick inline edit/rename */}
                         <td className="px-5 py-4">
@@ -500,12 +517,22 @@ export default function DashboardPage({
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             </div>
           )}
+
+          {/* Interactive Telemetry Charts (Last Day 24h / Last Month 30d / Last 3 Months 90d) */}
+          <TelemetryCharts
+            t={t}
+            machines={machines}
+            selectedMachineName={selectedChartMachine}
+            onSelectMachineName={setSelectedChartMachine}
+            refreshKey={chartRefreshKey}
+          />
         </>
       )}
 

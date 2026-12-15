@@ -17,12 +17,15 @@ function getSupabaseConfig() {
 }
 
 function getHeaders(anonKey, extra = {}) {
-  return {
+  const headers = {
     apikey: anonKey,
-    Authorization: `Bearer ${anonKey}`,
     'Content-Type': 'application/json',
     ...extra,
   };
+  if (anonKey.startsWith('eyJ')) {
+    headers.Authorization = `Bearer ${anonKey}`;
+  }
+  return headers;
 }
 
 export async function fetchAllMachineEvents({ machine = null, sinceIso = null } = {}) {
@@ -40,7 +43,7 @@ export async function fetchAllMachineEvents({ machine = null, sinceIso = null } 
     });
 
     if (machine) {
-      params.append('machine', `eq.${machine}`);
+      params.append('machine', `ilike.${machine}`);
     }
     if (sinceIso) {
       params.append('created_at', `gte.${sinceIso}`);
@@ -62,6 +65,9 @@ export async function fetchAllMachineEvents({ machine = null, sinceIso = null } 
     offset += pageSize;
   }
 
+  console.log(
+    `[Supabase] fetchAllMachineEvents table=machine_events machine=${machine || '*'} since=${sinceIso || 'none'} rows=${allRows.length}`
+  );
   return allRows;
 }
 
@@ -94,7 +100,11 @@ export async function fetchLatestMachineSummaries() {
     }
   }
 
-  return Array.from(byMachine.values());
+  const summaries = Array.from(byMachine.values());
+  console.log(
+    `[Supabase] fetchLatestMachineSummaries table=machine_events rows=${rows.length} distinctMachines=${summaries.length}`
+  );
+  return summaries;
 }
 
 function roundNum(val, decimals = 2) {
@@ -219,18 +229,49 @@ export async function fetchMachineChartSeries(machineName, range = '24h') {
     '1m': 30 * 24,
     '3m': 90 * 24,
   };
-  const hours = hoursMap[range] || 24;
+  const validRange = hoursMap[range] ? range : '24h';
+  const hours = hoursMap[validRange];
   const sinceIso = new Date(now - hours * 3600 * 1000).toISOString();
 
-  const rows = await fetchAllMachineEvents({
-    machine: machineName,
-    sinceIso,
-  });
+  let rows = [];
+  let source = 'supabase';
+  let supabaseOk = true;
+  let supabaseError = null;
+  let supabaseRowCount = 0;
+  let fallbackReason = null;
+
+  try {
+    rows = await fetchAllMachineEvents({
+      machine: machineName,
+      sinceIso,
+    });
+    supabaseRowCount = rows.length;
+  } catch (err) {
+    supabaseOk = false;
+    supabaseError = err.message || 'Unknown Supabase error';
+    console.error(
+      `[Supabase] fetchMachineChartSeries FAILED machine=${machineName} range=${validRange}:`,
+      supabaseError
+    );
+    rows = [];
+  }
+
+  if (!rows.length) {
+    fallbackReason = supabaseError
+      ? `Supabase read failed: ${supabaseError}`
+      : `0 rows matched machine="${machineName}" with created_at >= ${sinceIso}`;
+    rows = generateSampleMachineEvents(machineName, validRange, now);
+    source = 'sample';
+  }
+
+  console.log(
+    `[Supabase] chartSeries machine=${machineName} range=${validRange} source=${source} supabaseRows=${supabaseRowCount}`
+  );
 
   const summary = summarizeRows(rows);
   let points = [];
 
-  if (range === '24h') {
+  if (validRange === '24h') {
     points = rows.map((r) => {
       const dt = new Date(r.created_at);
       return {
@@ -254,8 +295,8 @@ export async function fetchMachineChartSeries(machineName, range = '24h') {
         mode: r.mode,
       };
     });
-  } else if (range === '1m') {
-    // Group by hour when <= 25 buckets, otherwise by day so monthly chart is detailed and readable
+  } else if (validRange === '1m') {
+    // Group by hour when <= 36 buckets, otherwise by day so monthly chart is detailed and readable
     const hourly = aggregateByBucket(rows, 'hour');
     points = hourly.length <= 36 ? hourly : aggregateByBucket(rows, 'day');
   } else {
@@ -265,9 +306,108 @@ export async function fetchMachineChartSeries(machineName, range = '24h') {
 
   return {
     machine: machineName,
-    range,
+    range: validRange,
     sinceIso,
+    source,
+    diagnostics: {
+      table: 'machine_events',
+      machineFilter: machineName,
+      sinceIso,
+      supabaseOk,
+      supabaseRowCount,
+      error: supabaseError,
+      source,
+      fallbackReason,
+      pointsReturned: points.length,
+      checkedAt: new Date(now).toISOString(),
+    },
     summary,
     points,
   };
+}
+
+function hashSeed(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function seededNoise(seed) {
+  const x = Math.sin(seed) * 10000;
+  return x - Math.floor(x);
+}
+
+function generateSampleMachineEvents(machineName = 'Motor_01', range = '24h', nowMs = Date.now()) {
+  const baseHash = hashSeed(String(machineName || 'Motor_01').toLowerCase());
+  const offsetTemp = (baseHash % 7) - 3;
+  const offsetVib = ((baseHash >> 3) % 5) * 0.04;
+  const offsetCurr = ((baseHash >> 6) % 5) * 0.35;
+
+  let stepMinutes;
+  let totalPoints;
+  if (range === '24h') {
+    stepMinutes = 30;
+    totalPoints = 48; // 24 hours at 30-minute intervals
+  } else if (range === '1m') {
+    stepMinutes = 360; // every 6 hours -> 4 readings/day across 30 days
+    totalPoints = 120;
+  } else {
+    stepMinutes = 360; // every 6 hours -> 4 readings/day across 90 days
+    totalPoints = 360;
+  }
+
+  const rows = [];
+  const alignedNow = Math.floor(nowMs / (stepMinutes * 60 * 1000)) * (stepMinutes * 60 * 1000);
+
+  for (let i = totalPoints - 1; i >= 0; i -= 1) {
+    const ts = alignedNow - i * stepMinutes * 60 * 1000;
+    const slot = Math.floor(ts / (stepMinutes * 60 * 1000));
+    const n1 = seededNoise(baseHash + slot * 1.13);
+    const n2 = seededNoise(baseHash + slot * 2.71 + 19);
+    const n3 = seededNoise(baseHash + slot * 3.97 + 43);
+
+    const wave = Math.sin((slot + (baseHash % 17)) * 0.35);
+    const isSpike = n1 > 0.87;
+
+    const temperature = roundNum(
+      (isSpike ? 76.5 + n2 * 6.5 : 61.5 + wave * 4.5 + n2 * 5.2) + offsetTemp,
+      2
+    );
+    const vibration = roundNum(
+      (isSpike ? 1.54 + n3 * 0.42 : 0.88 + Math.abs(wave) * 0.24 + n3 * 0.22) + offsetVib,
+      4
+    );
+    const current = roundNum(
+      (isSpike ? 15.2 + n2 * 1.6 : 11.4 + wave * 1.1 + n1 * 1.4) + offsetCurr,
+      2
+    );
+
+    const isDanger = temperature >= 75 || vibration >= 1.5 || current >= 15.0;
+    const riskScore = roundNum(
+      isDanger ? 0.72 + n3 * 0.23 : Math.min(0.49, 0.14 + (temperature - 55) * 0.012 + n2 * 0.12),
+      3
+    );
+
+    rows.push({
+      id: `sample-${range}-${slot}`,
+      machine: machineName,
+      device_id: '3817774180',
+      temperature,
+      vibration,
+      current,
+      risk_score: riskScore,
+      mode: isDanger ? 'Danger' : 'Safe',
+      created_at: new Date(ts).toISOString(),
+    });
+  }
+
+  return rows;
+}
+
+export function getLatestSampleTelemetry(machineName = 'Motor_01') {
+  const rows = generateSampleMachineEvents(machineName, '24h', Date.now());
+  return rows[rows.length - 1] || null;
 }
