@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { THRESHOLDS } from './telemetry.js';
 
 function getSupabaseConfig() {
   const url = process.env.SUPABASE_URL?.trim();
@@ -111,11 +112,29 @@ function roundNum(val, decimals = 2) {
   return Number(Number(val || 0).toFixed(decimals));
 }
 
+// Classify a single reading against the standard operating thresholds, mirroring
+// evaluateTelemetry(): Temp 75 °C, Vibration 1.5 mm/s, Current 15 A.
+function classifyRow(row) {
+  const dangerParams =
+    (Number(row.temperature || 0) >= THRESHOLDS.temperature ? 1 : 0) +
+    (Number(row.vibration || 0) >= THRESHOLDS.vibration ? 1 : 0) +
+    (Number(row.current || 0) >= THRESHOLDS.current ? 1 : 0);
+  const isDangerMode = String(row.mode || '').toLowerCase() === 'danger';
+  const risk = Number(row.risk_score || 0);
+
+  if (dangerParams >= 2 || (isDangerMode && risk >= 0.9)) return 'critical';
+  if (dangerParams === 1 || isDangerMode) return 'warning';
+  return 'safe';
+}
+
 function summarizeRows(rows) {
   if (!rows.length) {
     return {
       totalEvents: 0,
       safeCount: 0,
+      warningCount: 0,
+      criticalCount: 0,
+      atRiskCount: 0,
       dangerCount: 0,
       avgTemp: 0,
       maxTemp: 0,
@@ -128,7 +147,8 @@ function summarizeRows(rows) {
   }
 
   let safeCount = 0;
-  let dangerCount = 0;
+  let warningCount = 0;
+  let criticalCount = 0;
   let sumT = 0;
   let sumV = 0;
   let sumC = 0;
@@ -138,8 +158,10 @@ function summarizeRows(rows) {
   let maxCurr = -Infinity;
 
   for (const r of rows) {
-    if (String(r.mode).toLowerCase() === 'danger') dangerCount += 1;
-    else safeCount += 1;
+    const cls = classifyRow(r);
+    if (cls === 'safe') safeCount += 1;
+    else if (cls === 'warning') warningCount += 1;
+    else criticalCount += 1;
 
     const t = Number(r.temperature || 0);
     const v = Number(r.vibration || 0);
@@ -156,10 +178,14 @@ function summarizeRows(rows) {
   }
 
   const n = rows.length;
+  const atRiskCount = warningCount + criticalCount;
   return {
     totalEvents: n,
     safeCount,
-    dangerCount,
+    warningCount,
+    criticalCount,
+    atRiskCount,
+    dangerCount: atRiskCount,
     avgTemp: roundNum(sumT / n, 1),
     maxTemp: roundNum(maxTemp, 1),
     avgVib: roundNum(sumV / n, 3),
@@ -215,9 +241,12 @@ function aggregateByBucket(rows, bucketMode) {
       maxCurrent: s.maxCurr,
       riskScore: s.avgRisk,
       safeCount: s.safeCount,
-      dangerCount: s.dangerCount,
+      warningCount: s.warningCount,
+      criticalCount: s.criticalCount,
+      atRiskCount: s.atRiskCount,
+      dangerCount: s.atRiskCount,
       eventCount: s.totalEvents,
-      mode: s.dangerCount > s.safeCount ? 'Danger' : 'Safe',
+      mode: s.atRiskCount > 0 ? 'Danger' : 'Safe',
     };
   });
 }
@@ -233,45 +262,19 @@ export async function fetchMachineChartSeries(machineName, range = '24h') {
   const hours = hoursMap[validRange];
   const sinceIso = new Date(now - hours * 3600 * 1000).toISOString();
 
-  let rows = [];
-  let source = 'supabase';
-  let supabaseOk = true;
-  let supabaseError = null;
-  let supabaseRowCount = 0;
-  let fallbackReason = null;
-
-  try {
-    rows = await fetchAllMachineEvents({
-      machine: machineName,
-      sinceIso,
-    });
-    supabaseRowCount = rows.length;
-  } catch (err) {
-    supabaseOk = false;
-    supabaseError = err.message || 'Unknown Supabase error';
-    console.error(
-      `[Supabase] fetchMachineChartSeries FAILED machine=${machineName} range=${validRange}:`,
-      supabaseError
-    );
-    rows = [];
-  }
-
-  if (!rows.length) {
-    fallbackReason = supabaseError
-      ? `Supabase read failed: ${supabaseError}`
-      : `0 rows matched machine="${machineName}" with created_at >= ${sinceIso}`;
-    rows = generateSampleMachineEvents(machineName, validRange, now);
-    source = 'sample';
-  }
+  // Real data only — no sample/mock fallback. A Supabase read failure propagates to
+  // the caller (502); an empty window returns an empty dataset (points: []).
+  const rows = await fetchAllMachineEvents({ machine: machineName, sinceIso });
+  const source = rows.length ? 'supabase' : 'empty';
 
   console.log(
-    `[Supabase] chartSeries machine=${machineName} range=${validRange} source=${source} supabaseRows=${supabaseRowCount}`
+    `[Supabase] chartSeries machine=${machineName} range=${validRange} source=${source} rows=${rows.length}`
   );
 
   const summary = summarizeRows(rows);
   let points = [];
 
-  if (validRange === '24h') {
+  if (rows.length && validRange === '24h') {
     points = rows.map((r) => {
       const dt = new Date(r.created_at);
       return {
@@ -295,11 +298,11 @@ export async function fetchMachineChartSeries(machineName, range = '24h') {
         mode: r.mode,
       };
     });
-  } else if (validRange === '1m') {
+  } else if (rows.length && validRange === '1m') {
     // Group by hour when <= 36 buckets, otherwise by day so monthly chart is detailed and readable
     const hourly = aggregateByBucket(rows, 'hour');
     points = hourly.length <= 36 ? hourly : aggregateByBucket(rows, 'day');
-  } else {
+  } else if (rows.length) {
     // 3m: daily buckets across up to 90 days
     points = aggregateByBucket(rows, 'day');
   }
@@ -313,11 +316,8 @@ export async function fetchMachineChartSeries(machineName, range = '24h') {
       table: 'machine_events',
       machineFilter: machineName,
       sinceIso,
-      supabaseOk,
-      supabaseRowCount,
-      error: supabaseError,
+      supabaseRowCount: rows.length,
       source,
-      fallbackReason,
       pointsReturned: points.length,
       checkedAt: new Date(now).toISOString(),
     },
@@ -326,88 +326,4 @@ export async function fetchMachineChartSeries(machineName, range = '24h') {
   };
 }
 
-function hashSeed(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i += 1) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
 
-function seededNoise(seed) {
-  const x = Math.sin(seed) * 10000;
-  return x - Math.floor(x);
-}
-
-function generateSampleMachineEvents(machineName = 'Motor_01', range = '24h', nowMs = Date.now()) {
-  const baseHash = hashSeed(String(machineName || 'Motor_01').toLowerCase());
-  const offsetTemp = (baseHash % 7) - 3;
-  const offsetVib = ((baseHash >> 3) % 5) * 0.04;
-  const offsetCurr = ((baseHash >> 6) % 5) * 0.35;
-
-  let stepMinutes;
-  let totalPoints;
-  if (range === '24h') {
-    stepMinutes = 30;
-    totalPoints = 48; // 24 hours at 30-minute intervals
-  } else if (range === '1m') {
-    stepMinutes = 360; // every 6 hours -> 4 readings/day across 30 days
-    totalPoints = 120;
-  } else {
-    stepMinutes = 360; // every 6 hours -> 4 readings/day across 90 days
-    totalPoints = 360;
-  }
-
-  const rows = [];
-  const alignedNow = Math.floor(nowMs / (stepMinutes * 60 * 1000)) * (stepMinutes * 60 * 1000);
-
-  for (let i = totalPoints - 1; i >= 0; i -= 1) {
-    const ts = alignedNow - i * stepMinutes * 60 * 1000;
-    const slot = Math.floor(ts / (stepMinutes * 60 * 1000));
-    const n1 = seededNoise(baseHash + slot * 1.13);
-    const n2 = seededNoise(baseHash + slot * 2.71 + 19);
-    const n3 = seededNoise(baseHash + slot * 3.97 + 43);
-
-    const wave = Math.sin((slot + (baseHash % 17)) * 0.35);
-    const isSpike = n1 > 0.87;
-
-    const temperature = roundNum(
-      (isSpike ? 76.5 + n2 * 6.5 : 61.5 + wave * 4.5 + n2 * 5.2) + offsetTemp,
-      2
-    );
-    const vibration = roundNum(
-      (isSpike ? 1.54 + n3 * 0.42 : 0.88 + Math.abs(wave) * 0.24 + n3 * 0.22) + offsetVib,
-      4
-    );
-    const current = roundNum(
-      (isSpike ? 15.2 + n2 * 1.6 : 11.4 + wave * 1.1 + n1 * 1.4) + offsetCurr,
-      2
-    );
-
-    const isDanger = temperature >= 75 || vibration >= 1.5 || current >= 15.0;
-    const riskScore = roundNum(
-      isDanger ? 0.72 + n3 * 0.23 : Math.min(0.49, 0.14 + (temperature - 55) * 0.012 + n2 * 0.12),
-      3
-    );
-
-    rows.push({
-      id: `sample-${range}-${slot}`,
-      machine: machineName,
-      device_id: '3817774180',
-      temperature,
-      vibration,
-      current,
-      risk_score: riskScore,
-      mode: isDanger ? 'Danger' : 'Safe',
-      created_at: new Date(ts).toISOString(),
-    });
-  }
-
-  return rows;
-}
-
-export function getLatestSampleTelemetry(machineName = 'Motor_01') {
-  const rows = generateSampleMachineEvents(machineName, '24h', Date.now());
-  return rows[rows.length - 1] || null;
-}

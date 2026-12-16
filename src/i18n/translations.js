@@ -148,7 +148,6 @@ export const translations = {
 
     // Telemetry Charts
     chartsTitle: 'Telemetry Analytics & Historical Charts',
-    chartsSubtitle: 'Temperature, vibration, current, and risk/status trends across timeframes',
     chartMachineLabel: 'Chart Machine',
     range24h: 'Last Day (24h)',
     range1m: 'Last Month (30d)',
@@ -165,8 +164,15 @@ export const translations = {
     chartPeak: 'Peak',
     chartNoData: 'No telemetry records found in this timeframe.',
     supabaseLiveTag: 'Supabase Live DB',
-    sampleFallbackTag: 'Sample Historical Feed',
     riskLabel: 'Risk',
+    baselineBadge: 'Standard Data (Baseline)',
+    chartEmptyTitle: 'No telemetry recorded in this window',
+    chartEmptyDesc:
+      'Machine {machine} reported no rows in the {range} window — machine idle or offline during the selected period.',
+    atRiskEvents: 'At-Risk Events',
+    atRiskShort: 'At-Risk',
+    safetyVsRiskTitle: 'Safety vs. Risk Comparison',
+    ofReadings: 'of readings',
 
     // Account Page
     accountTitle: 'Account Settings',
@@ -336,7 +342,6 @@ export const translations = {
 
     // Telemetry Charts
     chartsTitle: 'الرسوم البيانية وتحليل القراءات التاريخية',
-    chartsSubtitle: 'اتجاهات الحرارة والاهتزاز والتيار ومؤشر المخاطر والحالة عبر الفترات الزمنية',
     chartMachineLabel: 'الآلة المعروضة',
     range24h: 'آخر يوم (24 ساعة)',
     range1m: 'آخر شهر (30 يوم)',
@@ -353,8 +358,15 @@ export const translations = {
     chartPeak: 'الذروة',
     chartNoData: 'لا توجد قراءات مسجلة في هذه الفترة الزمنية.',
     supabaseLiveTag: 'قاعدة بيانات Supabase مباشرة',
-    sampleFallbackTag: 'بيانات تاريخية تجريبية',
     riskLabel: 'الخطورة',
+    baselineBadge: 'بيانات معيارية (مرجعية)',
+    chartEmptyTitle: 'لا توجد قياسات مسجلة في هذه الفترة',
+    chartEmptyDesc:
+      'لم تُسجّل الآلة {machine} أي قراءات في نطاق {range} — الآلة متوقفة أو غير متصلة خلال الفترة المحددة.',
+    atRiskEvents: 'حالات معرّضة للخطر',
+    atRiskShort: 'معرّضة للخطر',
+    safetyVsRiskTitle: 'مقارنة الأمان مقابل الخطر',
+    ofReadings: 'من القراءات',
 
     // Account Page
     accountTitle: 'إعدادات الحساب',

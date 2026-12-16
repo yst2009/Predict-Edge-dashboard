@@ -8,13 +8,11 @@ import {
   Cpu,
   Flame,
   Gauge,
-  Pause,
   Pencil,
-  Play,
   Plus,
   QrCode,
-  RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   X,
   Zap,
@@ -23,6 +21,11 @@ import { api } from '../lib/api';
 import Breadcrumb from './Breadcrumb';
 import QrScannerModal from './QrScannerModal';
 import TelemetryCharts from './TelemetryCharts';
+
+// Calm background polling for telemetry + chart refresh. Keep within the
+// 250s–500s window so we periodically pick up new Supabase rows without
+// hammering the API or re-rendering constantly. Default: 300s (5 min).
+const TELEMETRY_POLL_MS = 300000;
 
 function MetricBadge({ status, t }) {
   const isSafe = status === 'Safe';
@@ -76,7 +79,6 @@ export default function DashboardPage({
   const [machines, setMachines] = useState([]);
   const [activeFactory, setActiveFactory] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [liveEnabled, setLiveEnabled] = useState(true);
   const [ticking, setTicking] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
 
@@ -136,12 +138,12 @@ export default function DashboardPage({
   }, [selectedFactoryId, ticking, onRefreshFactories]);
 
   useEffect(() => {
-    if (!selectedFactoryId || !liveEnabled || machines.length === 0) return undefined;
+    if (!selectedFactoryId || machines.length === 0) return undefined;
     const timer = setInterval(() => {
-      triggerTelemetryTick();
-    }, 3500);
+      triggerTelemetryTick(true);
+    }, TELEMETRY_POLL_MS);
     return () => clearInterval(timer);
-  }, [selectedFactoryId, liveEnabled, machines.length, triggerTelemetryTick]);
+  }, [selectedFactoryId, machines.length, triggerTelemetryTick]);
 
   const handleAddMachine = async (e) => {
     e.preventDefault();
@@ -231,38 +233,6 @@ export default function DashboardPage({
 
         {selectedFactoryId && (
           <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setLiveEnabled((v) => !v)}
-              className={`inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
-                liveEnabled
-                  ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
-                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-cyan-500/40 hover:text-cyan-600 dark:border-slate-700 dark:bg-[#0B1120] dark:text-slate-300'
-              }`}
-            >
-              {liveEnabled ? (
-                <>
-                  <Pause className="h-3.5 w-3.5" />
-                  <span>{t.liveActive}</span>
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5" />
-                  <span>{t.livePaused}</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => triggerTelemetryTick(true)}
-              disabled={ticking}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:border-cyan-500/40 hover:text-cyan-600 dark:border-slate-700 dark:bg-[#0B1120] dark:text-slate-200 dark:hover:text-cyan-400"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${ticking ? 'animate-spin text-cyan-500' : ''}`} />
-              <span>{t.refreshNow}</span>
-            </button>
-
             <motion.button
               whileHover={{ scale: 1.02 }}
               whileTap={{ scale: 0.98 }}
@@ -307,9 +277,15 @@ export default function DashboardPage({
           {/* Factory Heading + KPIs */}
           <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
             <div>
-              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-                {activeFactory?.name || t.dashboardTitle}
-              </h1>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  {activeFactory?.name || t.dashboardTitle}
+                </h1>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 dark:text-emerald-300">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {t.baselineBadge}
+                </span>
+              </div>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 {activeFactory?.location ? `${activeFactory.location} • ` : ''}
                 {lastUpdated ? `${t.lastUpdated}: ${lastUpdated.toLocaleTimeString()}` : t.dashboardTitle}
@@ -380,6 +356,15 @@ export default function DashboardPage({
             </div>
           ) : (
             <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white/85 shadow-sm backdrop-blur-md dark:border-slate-800 dark:bg-[#111827]/85">
+              <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-200/90 bg-slate-50/70 px-5 py-2.5 dark:border-slate-800 dark:bg-[#0B1120]/50">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 dark:text-emerald-300">
+                  <ShieldCheck className="h-3 w-3" />
+                  {t.baselineBadge}
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {machines.length} {t.machinesCount}
+                </span>
+              </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[780px] border-collapse text-start">
                   <thead>

@@ -8,7 +8,10 @@ import {
   Database,
   Flame,
   Gauge,
+  PowerOff,
+  Scale,
   ShieldAlert,
+  ShieldCheck,
   Zap,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -325,6 +328,9 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
   const summary = data?.summary || {
     totalEvents: 0,
     safeCount: 0,
+    warningCount: 0,
+    criticalCount: 0,
+    atRiskCount: 0,
     dangerCount: 0,
     avgTemp: 0,
     maxTemp: 0,
@@ -336,22 +342,44 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
   };
   const points = data?.points || [];
 
+  const total = summary.totalEvents || 0;
+  // Normalise counts so the UI never renders blanks. When the payload predates the
+  // Warning/Critical split we fall back to the legacy `dangerCount` (= Warning +
+  // Critical) so At-Risk is still reported accurately.
+  const safeCount = Number(summary.safeCount || 0);
+  const warningCount = Number(summary.warningCount || 0);
+  const criticalCount = Number(summary.criticalCount || 0);
+  const atRiskCount = Number(
+    summary.atRiskCount ?? summary.dangerCount ?? warningCount + criticalCount ?? 0
+  );
+  // Derive percentages so Safe% + At-Risk% === 100 and Warning% + Critical% === At-Risk%.
+  const safePct = total > 0 ? Math.round((safeCount / total) * 100) : 0;
+  const atRiskPct = total > 0 ? 100 - safePct : 0;
+  const warningPct = total > 0 ? Math.round((warningCount / total) * 100) : 0;
+  const criticalPct = total > 0 ? Math.max(0, atRiskPct - warningPct) : 0;
+  const rangeLabel = timeframes.find((tf) => tf.id === range)?.label || range;
+  const isLoadingInitial = loading && !data;
+  const isEmpty = !loading && !error && !!data && points.length === 0;
+
   return (
     <section className="space-y-4 pt-2">
       {/* Header + Timeframe Tabs */}
       <div className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200/80 bg-white/80 p-4 backdrop-blur-md lg:flex-row lg:items-center dark:border-slate-800/80 dark:bg-[#111827]/80">
-        <div className="space-y-1">
+        <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <BarChart3 className="h-5 w-5 text-cyan-500" />
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">{t.chartsTitle}</h2>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-700 ring-1 ring-cyan-500/30 dark:text-cyan-300">
-              <Database className="h-3 w-3" />
-              <span>
-                {data?.source === 'sample' ? t.sampleFallbackTag : t.supabaseLiveTag}
-              </span>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 dark:text-emerald-300">
+              <ShieldCheck className="h-3 w-3" />
+              <span>{t.baselineBadge}</span>
             </span>
+            {points.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-700 ring-1 ring-cyan-500/30 dark:text-cyan-300">
+                <Database className="h-3 w-3" />
+                <span>{t.supabaseLiveTag}</span>
+              </span>
+            )}
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">{t.chartsSubtitle}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -404,83 +432,138 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
         </div>
       </div>
 
-      {/* Diagnostic Status Strip */}
-      {data?.diagnostics && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3.5 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-[#0B1120]/70 dark:text-slate-400">
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`inline-block h-2 w-2 rounded-full ${
-                data.diagnostics.supabaseOk ? 'bg-emerald-500' : 'bg-rose-500'
-              }`}
-            />
-            <span className="font-semibold text-slate-800 dark:text-slate-200">
-              {data.diagnostics.supabaseOk ? 'Supabase Read OK' : 'Supabase Read Failed'}
-            </span>
-            <span>•</span>
-            <span className="font-mono-num">
-              table={data.diagnostics.table} | machine={data.diagnostics.machineFilter} |
-              supabaseRows={data.diagnostics.supabaseRowCount} | chartPoints=
-              {data.diagnostics.pointsReturned}
-            </span>
-          </div>
-          {data.diagnostics.fallbackReason && (
-            <span className="text-amber-600 dark:text-amber-400">
-              {data.diagnostics.fallbackReason}
-            </span>
-          )}
-        </div>
-      )}
-
       {/* Period Summary KPIs */}
       {error && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-600 dark:text-rose-300">
           {error}
         </div>
       )}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-2xl border border-slate-200/80 bg-white/80 p-3.5 dark:border-slate-800 dark:bg-[#111827]/80">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>{t.chartTotalReadings}</span>
-            <Activity className="h-4 w-4 text-cyan-500" />
+      {!isLoadingInitial && !isEmpty && (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="rounded-2xl border border-slate-200/80 bg-white/80 p-3.5 dark:border-slate-800 dark:bg-[#111827]/80">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span>{t.chartTotalReadings}</span>
+              <Activity className="h-4 w-4 text-cyan-500" />
+            </div>
+            <p className="font-mono-num mt-1.5 text-xl font-bold text-slate-900 dark:text-white">
+              {summary.totalEvents}
+            </p>
           </div>
-          <p className="font-mono-num mt-1.5 text-xl font-bold text-slate-900 dark:text-white">
-            {summary.totalEvents}
-          </p>
-        </div>
 
-        <div className="rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-3.5">
-          <div className="flex items-center justify-between text-xs font-medium text-emerald-700 dark:text-emerald-300">
-            <span>{t.chartSafeEvents}</span>
-            <CheckCircle2 className="h-4 w-4" />
+          <div className="rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-3.5">
+            <div className="flex items-center justify-between text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              <span>{t.chartSafeEvents}</span>
+              <CheckCircle2 className="h-4 w-4" />
+            </div>
+            <p className="font-mono-num mt-1.5 text-xl font-bold text-emerald-700 dark:text-emerald-300">
+              {safeCount}
+              <span className="ms-1.5 text-xs font-semibold opacity-70">({safePct}%)</span>
+            </p>
           </div>
-          <p className="font-mono-num mt-1.5 text-xl font-bold text-emerald-700 dark:text-emerald-300">
-            {summary.safeCount}
-          </p>
-        </div>
 
-        <div className="rounded-2xl border border-rose-500/20 bg-rose-500/5 p-3.5">
-          <div className="flex items-center justify-between text-xs font-medium text-rose-700 dark:text-rose-300">
-            <span>{t.chartDangerEvents}</span>
-            <AlertTriangle className="h-4 w-4" />
+          <div className="rounded-2xl border border-rose-500/20 bg-rose-500/5 p-3.5">
+            <div className="flex items-center justify-between text-xs font-medium text-rose-700 dark:text-rose-300">
+              <span>{t.atRiskEvents}</span>
+              <AlertTriangle className="h-4 w-4" />
+            </div>
+            <p className="font-mono-num mt-1.5 text-xl font-bold text-rose-700 dark:text-rose-300">
+              {atRiskCount}
+              <span className="ms-1.5 text-xs font-semibold opacity-70">({atRiskPct}%)</span>
+            </p>
           </div>
-          <p className="font-mono-num mt-1.5 text-xl font-bold text-rose-700 dark:text-rose-300">
-            {summary.dangerCount}
-          </p>
-        </div>
 
-        <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-3.5">
-          <div className="flex items-center justify-between text-xs font-medium text-amber-700 dark:text-amber-300">
-            <span>{t.chartAvgRisk}</span>
-            <ShieldAlert className="h-4 w-4" />
+          <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-3.5">
+            <div className="flex items-center justify-between text-xs font-medium text-amber-700 dark:text-amber-300">
+              <span>{t.chartAvgRisk}</span>
+              <ShieldAlert className="h-4 w-4" />
+            </div>
+            <p className="font-mono-num mt-1.5 text-xl font-bold text-amber-700 dark:text-amber-300">
+              {summary.avgRisk}%
+            </p>
           </div>
-          <p className="font-mono-num mt-1.5 text-xl font-bold text-amber-700 dark:text-amber-300">
-            {summary.avgRisk}%
+        </div>
+      )}
+
+      {/* Safety vs. Risk Comparison */}
+      {!isLoadingInitial && !isEmpty && (
+        <div className="rounded-2xl border border-slate-200/80 bg-white/80 p-4 backdrop-blur-md dark:border-slate-800 dark:bg-[#111827]/80">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Scale className="h-4 w-4 text-slate-400" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                {t.safetyVsRiskTitle}
+              </h3>
+            </div>
+            <div className="flex items-center gap-2.5 text-xs font-bold">
+              <span className="text-emerald-600 dark:text-emerald-400">
+                {t.badgeSafe} {safePct}%
+              </span>
+              <span className="text-slate-300 dark:text-slate-600">•</span>
+              <span className="text-rose-600 dark:text-rose-400">
+                {t.atRiskShort} {atRiskPct}%
+              </span>
+            </div>
+          </div>
+
+          {/* Stacked ratio bar */}
+          <div className="flex h-3 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+            <div
+              className="bg-emerald-500 transition-all"
+              style={{ width: `${safePct}%` }}
+              title={`${t.badgeSafe} ${safePct}%`}
+            />
+            <div
+              className="bg-amber-400 transition-all"
+              style={{ width: `${warningPct}%` }}
+              title={`${t.statusWarning} ${warningPct}%`}
+            />
+            <div
+              className="bg-rose-500 transition-all"
+              style={{ width: `${criticalPct}%` }}
+              title={`${t.statusCritical} ${criticalPct}%`}
+            />
+          </div>
+
+          {/* Breakdown: Warning vs Critical */}
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="flex items-center justify-between rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2">
+              <span className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                {t.badgeSafe}
+              </span>
+              <span className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                {safeCount} · {safePct}%
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-xl border border-amber-500/20 bg-amber-500/5 px-3 py-2">
+              <span className="flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                <span className="h-2.5 w-2.5 rounded-full bg-amber-400" />
+                {t.statusWarning}
+              </span>
+              <span className="font-mono-num text-xs font-bold text-amber-700 dark:text-amber-300">
+                {warningCount} · {warningPct}%
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-xl border border-rose-500/20 bg-rose-500/5 px-3 py-2">
+              <span className="flex items-center gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                <span className="h-2.5 w-2.5 rounded-full bg-rose-500" />
+                {t.statusCritical}
+              </span>
+              <span className="font-mono-num text-xs font-bold text-rose-700 dark:text-rose-300">
+                {criticalCount} · {criticalPct}%
+              </span>
+            </div>
+          </div>
+
+          <p className="mt-2.5 text-[11px] text-slate-400 dark:text-slate-500">
+            {t.atRiskEvents}: {atRiskCount} · {atRiskPct}% {t.ofReadings} (
+            {t.statusWarning} {warningPct}% + {t.statusCritical} {criticalPct}%)
           </p>
         </div>
-      </div>
+      )}
 
       {/* Charts Grid */}
-      {loading && !data ? (
+      {isLoadingInitial ? (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           {[1, 2, 3, 4].map((i) => (
             <div
@@ -488,6 +571,22 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
               className="h-64 animate-pulse rounded-2xl border border-slate-200 bg-white/70 dark:border-slate-800 dark:bg-[#111827]/70"
             />
           ))}
+        </div>
+      ) : isEmpty ? (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-slate-300 bg-white/70 px-6 py-14 text-center dark:border-slate-700 dark:bg-[#111827]/70">
+          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500">
+            <PowerOff className="h-6 w-6" />
+          </span>
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+              {t.chartEmptyTitle}
+            </h3>
+            <p className="max-w-md text-xs text-slate-500 dark:text-slate-400">
+              {t.chartEmptyDesc
+                .replace('{machine}', activeMachine)
+                .replace('{range}', rangeLabel)}
+            </p>
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
@@ -545,22 +644,24 @@ export default function TelemetryCharts({ t, machines, selectedMachineName, onSe
                 <div className="mt-2.5 space-y-1 border-t border-slate-100 pt-2.5 dark:border-slate-800">
                   <div className="flex items-center justify-between text-[11px] font-medium">
                     <span className="text-emerald-600 dark:text-emerald-400">
-                      {t.badgeSafe}: {summary.safeCount} (
-                      {Math.round((summary.safeCount / summary.totalEvents) * 100)}%)
+                      {t.badgeSafe}: {safeCount} ({safePct}%)
                     </span>
                     <span className="text-rose-600 dark:text-rose-400">
-                      {t.badgeDanger}: {summary.dangerCount} (
-                      {Math.round((summary.dangerCount / summary.totalEvents) * 100)}%)
+                      {t.atRiskShort}: {atRiskCount} ({atRiskPct}%)
                     </span>
                   </div>
                   <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
                     <div
                       className="bg-emerald-500 transition-all"
-                      style={{ width: `${(summary.safeCount / summary.totalEvents) * 100}%` }}
+                      style={{ width: `${safePct}%` }}
+                    />
+                    <div
+                      className="bg-amber-400 transition-all"
+                      style={{ width: `${warningPct}%` }}
                     />
                     <div
                       className="bg-rose-500 transition-all"
-                      style={{ width: `${(summary.dangerCount / summary.totalEvents) * 100}%` }}
+                      style={{ width: `${criticalPct}%` }}
                     />
                   </div>
                 </div>

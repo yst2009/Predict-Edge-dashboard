@@ -91,18 +91,17 @@ export default function App() {
     }
   }, [user, refreshFactories]);
 
+  // After login, jump straight into the dashboard with the demo factory selected
+  // so telemetry + charts load immediately.
+  useEffect(() => {
+    if (user && factories.length > 0 && !selectedFactoryId) {
+      setSelectedFactoryId(factories[0].id);
+      setActivePage('dashboard');
+    }
+  }, [user, factories, selectedFactoryId]);
+
   const handleToggleLang = () => setLang((prev) => (prev === 'en' ? 'ar' : 'en'));
   const handleToggleTheme = () => setIsDark((prev) => !prev);
-
-  const handleUploadLogo = async (dataUrl) => {
-    const res = await api.updateBrandLogo(dataUrl);
-    setLogoUrl(res.logoUrl || null);
-  };
-
-  const handleResetLogo = async () => {
-    await api.updateBrandLogo(null);
-    setLogoUrl(null);
-  };
 
   const handleAuthSuccess = ({ token, user: authedUser }) => {
     setStoredToken(token);
@@ -134,16 +133,7 @@ export default function App() {
       <AmbientBackground isDark={isDark} />
       <CursorGlow intensity={user ? 'normal' : 'landing'} isDark={isDark} />
 
-      <Header
-        t={t}
-        lang={lang}
-        onToggleLang={handleToggleLang}
-        isDark={isDark}
-        onToggleTheme={handleToggleTheme}
-        logoUrl={logoUrl}
-        onUploadLogo={handleUploadLogo}
-        onResetLogo={handleResetLogo}
-      />
+      <Header t={t} logoUrl={logoUrl} />
 
       {authChecking ? (
         <div className="relative z-20 flex min-h-[calc(100vh-4rem)] items-center justify-center">

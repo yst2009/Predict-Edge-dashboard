@@ -1,14 +1,18 @@
 import 'dotenv/config';
-import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import express from 'express';
-import { db, ensurePrimaryFactoryForUser, hashPassword, verifyPassword } from './db.js';
+import {
+  createSessionToken,
+  requireAuth,
+  revokeToken,
+  updateDemoProfile,
+  validateCredentials,
+} from './auth.js';
+import * as store from './store.js';
 import { evaluateTelemetry } from './telemetry.js';
 import {
   fetchLatestMachineSummaries,
   fetchMachineChartSeries,
-  getLatestSampleTelemetry,
 } from './supabase.js';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -87,9 +91,7 @@ async function syncFactoryMachines(factory) {
     summaries = [];
   }
 
-  let rows = db
-    .prepare('SELECT * FROM machines WHERE factory_id = ? ORDER BY id ASC')
-    .all(factory.id);
+  let rows = store.listMachines(factory.id);
 
   // If this is the primary Supabase-linked factory, auto-register any new machine from Supabase
   if (factory.connection_code === 'PE-SUPABASE-LIVE' && summaries.length > 0) {
@@ -99,137 +101,36 @@ async function syncFactoryMachines(factory) {
     for (const s of summaries) {
       const mKey = String(s.machine || '').trim().toLowerCase();
       if (mKey && !existingKeys.has(mKey)) {
-        db.prepare(
-          `INSERT INTO machines (factory_id, name, device_id, supabase_machine, temperature, vibration, current, profile)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          factory.id,
-          s.machine,
-          String(s.device_id || ''),
-          s.machine,
-          Number(s.temperature || 0),
-          Number(s.vibration || 0),
-          Number(s.current || 0),
-          'supabase'
-        );
+        store.createMachine(factory.id, {
+          name: s.machine,
+          deviceId: String(s.device_id || ''),
+          supabaseMachine: s.machine,
+          temperature: Number(s.temperature || 0),
+          vibration: Number(s.vibration || 0),
+          current: Number(s.current || 0),
+          profile: 'supabase',
+        });
       }
     }
-    rows = db
-      .prepare('SELECT * FROM machines WHERE factory_id = ? ORDER BY id ASC')
-      .all(factory.id);
+    rows = store.listMachines(factory.id);
   }
 
-  const updateStmt = db.prepare(
-    `UPDATE machines
-     SET device_id = ?, supabase_machine = ?, temperature = ?, vibration = ?, current = ?, updated_at = ?
-     WHERE id = ?`
-  );
-
+  // Real data only — a machine with no matching Supabase row reports its stored
+  // values (no fabricated/sample telemetry).
   return rows.map((row) => {
     const supaRow = matchSupabaseRow(row, summaries);
-    const effectiveRow = supaRow || getLatestSampleTelemetry(row.supabase_machine || row.name);
     if (supaRow) {
-      updateStmt.run(
-        String(supaRow.device_id || row.device_id),
-        supaRow.machine || row.supabase_machine,
-        Number(supaRow.temperature || 0),
-        Number(supaRow.vibration || 0),
-        Number(supaRow.current || 0),
-        supaRow.created_at || new Date().toISOString(),
-        row.id
-      );
+      store.updateMachineTelemetry(row.id, {
+        deviceId: String(supaRow.device_id || row.device_id),
+        supabaseMachine: supaRow.machine || row.supabase_machine,
+        temperature: Number(supaRow.temperature || 0),
+        vibration: Number(supaRow.vibration || 0),
+        current: Number(supaRow.current || 0),
+        updatedAt: supaRow.created_at || new Date().toISOString(),
+      });
     }
-    return formatMachine(row, effectiveRow);
+    return formatMachine(row, supaRow);
   });
-}
-
-function getAuthSecret() {
-  return (
-    process.env.AUTH_SECRET ||
-    process.env.SUPABASE_ANON_KEY ||
-    'predictedge-local-dev-secret'
-  );
-}
-
-function createSessionToken(user) {
-  const payload = Buffer.from(
-    JSON.stringify({
-      uid: user.id,
-      email: user.email,
-      iat: Date.now(),
-      nonce: crypto.randomBytes(8).toString('hex'),
-    })
-  ).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', getAuthSecret())
-    .update(payload)
-    .digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-function verifyStatelessToken(token) {
-  const parts = String(token || '').split('.');
-  if (parts.length !== 2) return null;
-  const [payload, sig] = parts;
-  const expected = crypto
-    .createHmac('sha256', getAuthSecret())
-    .update(payload)
-    .digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expected);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return null;
-  }
-  try {
-    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-  } catch {
-    return null;
-  }
-}
-
-const revokedTokens = new Set();
-
-function extractToken(req) {
-  const auth = req.headers.authorization || '';
-  if (auth.startsWith('Bearer ')) {
-    return auth.slice(7).trim();
-  }
-  return null;
-}
-
-function requireAuth(req, res, next) {
-  const token = extractToken(req);
-  if (!token) {
-    return res.status(401).json({ code: 'UNAUTHORIZED', message: 'Authentication required' });
-  }
-  if (revokedTokens.has(token)) {
-    return res.status(401).json({ code: 'SESSION_EXPIRED', message: 'Invalid or expired session' });
-  }
-
-  let sessionUser = db
-    .prepare(
-      `SELECT u.* FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token = ?`
-    )
-    .get(token);
-
-  if (!sessionUser) {
-    const claims = verifyStatelessToken(token);
-    if (claims?.email) {
-      sessionUser = db
-        .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
-        .get(claims.email);
-    }
-  }
-
-  if (!sessionUser) {
-    return res.status(401).json({ code: 'SESSION_EXPIRED', message: 'Invalid or expired session' });
-  }
-
-  req.user = sessionUser;
-  req.sessionToken = token;
-  next();
 }
 
 // Health check
@@ -237,66 +138,28 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'PredictEdge API' });
 });
 
-// Brand Logo Settings (persisted globally so logo stays visible across auth/app)
+// Brand Logo Settings (in-memory, no database)
 app.get('/api/brand', (_req, res) => {
-  const row = db.prepare("SELECT value FROM app_settings WHERE key = 'brand_logo'").get();
-  res.json({ logoUrl: row?.value || null });
+  res.json({ logoUrl: store.getBrandLogo() });
 });
 
 app.put('/api/brand/logo', (req, res) => {
   const { logoUrl } = req.body || {};
   if (!logoUrl) {
-    db.prepare("DELETE FROM app_settings WHERE key = 'brand_logo'").run();
-    return res.json({ logoUrl: null });
+    return res.json({ logoUrl: store.setBrandLogo(null) });
   }
   if (typeof logoUrl !== 'string' || (!logoUrl.startsWith('data:image/') && !logoUrl.startsWith('/'))) {
     return res.status(400).json({ code: 'INVALID_IMAGE', message: 'Invalid image format' });
   }
-  db.prepare(
-    `INSERT INTO app_settings (key, value) VALUES ('brand_logo', ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-  ).run(logoUrl);
-  res.json({ logoUrl });
+  res.json({ logoUrl: store.setBrandLogo(logoUrl) });
 });
 
 // Auth Endpoints
-app.post('/api/auth/signup', (req, res) => {
-  const fullName = String(req.body?.fullName || '').trim();
-  const phone = String(req.body?.phone || '').trim();
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const password = String(req.body?.password || '');
-  const avatarUrl = req.body?.avatarUrl ? String(req.body.avatarUrl) : null;
-
-  if (!fullName || !phone || !email || password.length < 6) {
-    return res.status(400).json({
-      code: 'VALIDATION_ERROR',
-      message: 'Please fill all required fields (password minimum 6 characters).',
-    });
-  }
-
-  const existingEmail = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email);
-  if (existingEmail) {
-    return res.status(409).json({ code: 'EMAIL_EXISTS', message: 'Email is already registered.' });
-  }
-
-  const existingPhone = db.prepare('SELECT id FROM users WHERE phone = ?').get(phone);
-  if (existingPhone) {
-    return res.status(409).json({ code: 'PHONE_EXISTS', message: 'Phone number is already registered.' });
-  }
-
-  const result = db
-    .prepare(
-      'INSERT INTO users (full_name, phone, email, password_hash, avatar_url) VALUES (?, ?, ?, ?, ?)'
-    )
-    .run(fullName, phone, email, hashPassword(password), avatarUrl);
-
-  const userId = Number(result.lastInsertRowid);
-  ensurePrimaryFactoryForUser(userId);
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  const token = createSessionToken(user);
-  db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, userId);
-
-  res.status(201).json({ token, user: sanitizeUser(user) });
+app.post('/api/auth/signup', (_req, res) => {
+  res.status(403).json({
+    code: 'SIGNUP_DISABLED',
+    message: 'Account creation is disabled in demo mode. Please sign in with the demo account.',
+  });
 });
 
 app.post('/api/auth/login', (req, res) => {
@@ -312,11 +175,8 @@ app.post('/api/auth/login', (req, res) => {
     });
   }
 
-  const user = db
-    .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?) OR phone = ?')
-    .get(identifier, identifier);
-
-  if (!user || !verifyPassword(password, user.password_hash)) {
+  const user = validateCredentials(identifier, password);
+  if (!user) {
     return res.status(401).json({
       code: 'INVALID_CREDENTIALS',
       message: 'Invalid email/phone or password.',
@@ -324,14 +184,11 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const token = createSessionToken(user);
-  db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, user.id);
-
   res.json({ token, user: sanitizeUser(user) });
 });
 
 app.post('/api/auth/logout', requireAuth, (req, res) => {
-  revokedTokens.add(req.sessionToken);
-  db.prepare('DELETE FROM sessions WHERE token = ?').run(req.sessionToken);
+  revokeToken(req.sessionToken);
   res.json({ ok: true });
 });
 
@@ -354,20 +211,6 @@ app.put('/api/auth/profile', requireAuth, (req, res) => {
     });
   }
 
-  const emailTaken = db
-    .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?')
-    .get(email, req.user.id);
-  if (emailTaken) {
-    return res.status(409).json({ code: 'EMAIL_EXISTS', message: 'Email is already in use.' });
-  }
-
-  const phoneTaken = db
-    .prepare('SELECT id FROM users WHERE phone = ? AND id != ?')
-    .get(phone, req.user.id);
-  if (phoneTaken) {
-    return res.status(409).json({ code: 'PHONE_EXISTS', message: 'Phone number is already in use.' });
-  }
-
   if (newPassword && newPassword.length < 6) {
     return res.status(400).json({
       code: 'WEAK_PASSWORD',
@@ -375,15 +218,7 @@ app.put('/api/auth/profile', requireAuth, (req, res) => {
     });
   }
 
-  const passwordHash = newPassword ? hashPassword(newPassword) : req.user.password_hash;
-
-  db.prepare(
-    `UPDATE users
-     SET full_name = ?, email = ?, phone = ?, avatar_url = ?, password_hash = ?
-     WHERE id = ?`
-  ).run(fullName, email, phone, avatarUrl, passwordHash, req.user.id);
-
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  const updated = updateDemoProfile({ fullName, email, phone, avatarUrl, newPassword });
   res.json({ user: sanitizeUser(updated) });
 });
 
@@ -402,11 +237,9 @@ function formatFactory(f, stats = null) {
 }
 
 // Factory Endpoints
-app.get('/api/factories', requireAuth, async (req, res) => {
-  ensurePrimaryFactoryForUser(req.user.id);
-  const factories = db
-    .prepare('SELECT * FROM factories WHERE user_id = ? ORDER BY created_at DESC, id DESC')
-    .all(req.user.id);
+app.get('/api/factories', requireAuth, async (_req, res) => {
+  store.ensurePrimaryFactory();
+  const factories = store.listFactories();
 
   const enriched = [];
   for (const f of factories) {
@@ -454,14 +287,15 @@ app.post('/api/factories', requireAuth, (req, res) => {
     });
   }
 
-  const result = db
-    .prepare(
-      `INSERT INTO factories (user_id, name, location, description, logo_url, connection_code, webhook_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(req.user.id, name, location, description, logoUrl, connectionCode, webhookUrl);
+  const factory = store.createFactory({
+    name,
+    location,
+    description,
+    logoUrl,
+    connectionCode,
+    webhookUrl,
+  });
 
-  const factory = db.prepare('SELECT * FROM factories WHERE id = ?').get(Number(result.lastInsertRowid));
   res.status(201).json({
     factory: formatFactory(factory, {
       machineCount: 0,
@@ -472,32 +306,15 @@ app.post('/api/factories', requireAuth, (req, res) => {
   });
 });
 
-app.post('/api/factories/sample', requireAuth, async (req, res) => {
-  const result = db
-    .prepare(
-      'INSERT INTO factories (user_id, name, location, description, connection_code, webhook_url) VALUES (?, ?, ?, ?, ?, ?)'
-    )
-    .run(
-      req.user.id,
-      'PredictEdge Main Factory',
-      'Supabase Live Telemetry',
-      'Connected directly to primary industrial sensor database (machine_events).',
-      'PE-SUPABASE-LIVE',
-      ''
-    );
-  const factoryId = Number(result.lastInsertRowid);
-  const factory = db.prepare('SELECT * FROM factories WHERE id = ?').get(factoryId);
+app.post('/api/factories/sample', requireAuth, async (_req, res) => {
+  const factory = store.ensurePrimaryFactory();
   await syncFactoryMachines(factory);
-
-  res.status(201).json({ ok: true, factoryId });
+  res.status(201).json({ ok: true, factoryId: factory.id });
 });
 
 app.put('/api/factories/:id', requireAuth, (req, res) => {
   const factoryId = Number(req.params.id);
-  const existing = db
-    .prepare('SELECT * FROM factories WHERE id = ? AND user_id = ?')
-    .get(factoryId, req.user.id);
-
+  const existing = store.getFactory(factoryId);
   if (!existing) {
     return res.status(404).json({ code: 'NOT_FOUND', message: 'Factory not found.' });
   }
@@ -528,24 +345,21 @@ app.put('/api/factories/:id', requireAuth, (req, res) => {
     });
   }
 
-  db.prepare(
-    `UPDATE factories
-     SET name = ?, location = ?, description = ?, logo_url = ?, connection_code = ?, webhook_url = ?
-     WHERE id = ?`
-  ).run(name, location, description, logoUrl, connectionCode, webhookUrl, factoryId);
-
-  const updated = db.prepare('SELECT * FROM factories WHERE id = ?').get(factoryId);
-  res.json({
-    factory: formatFactory(updated),
+  const updated = store.updateFactory(factoryId, {
+    name,
+    location,
+    description,
+    logoUrl,
+    connectionCode,
+    webhookUrl,
   });
+  res.json({ factory: formatFactory(updated) });
 });
 
 app.delete('/api/factories/:id', requireAuth, (req, res) => {
   const factoryId = Number(req.params.id);
-  const info = db
-    .prepare('DELETE FROM factories WHERE id = ? AND user_id = ?')
-    .run(factoryId, req.user.id);
-  if (info.changes === 0) {
+  const removed = store.deleteFactory(factoryId);
+  if (!removed) {
     return res.status(404).json({ code: 'NOT_FOUND', message: 'Factory not found.' });
   }
   res.json({ ok: true });
@@ -554,28 +368,18 @@ app.delete('/api/factories/:id', requireAuth, (req, res) => {
 // Machines & Telemetry Endpoints
 app.get('/api/factories/:id/machines', requireAuth, async (req, res) => {
   const factoryId = Number(req.params.id);
-  const factory = db
-    .prepare('SELECT * FROM factories WHERE id = ? AND user_id = ?')
-    .get(factoryId, req.user.id);
-
+  const factory = store.getFactory(factoryId);
   if (!factory) {
     return res.status(404).json({ code: 'NOT_FOUND', message: 'Factory not found.' });
   }
 
   const machines = await syncFactoryMachines(factory);
-
-  res.json({
-    factory: formatFactory(factory),
-    machines,
-  });
+  res.json({ factory: formatFactory(factory), machines });
 });
 
 app.post('/api/factories/:id/machines', requireAuth, async (req, res) => {
   const factoryId = Number(req.params.id);
-  const factory = db
-    .prepare('SELECT * FROM factories WHERE id = ? AND user_id = ?')
-    .get(factoryId, req.user.id);
-
+  const factory = store.getFactory(factoryId);
   if (!factory) {
     return res.status(404).json({ code: 'NOT_FOUND', message: 'Factory not found.' });
   }
@@ -599,36 +403,22 @@ app.post('/api/factories/:id/machines', requireAuth, async (req, res) => {
 
   const matched = matchSupabaseRow({ name, device_id: deviceId, supabase_machine: name }, summaries);
 
-  const result = db
-    .prepare(
-      `INSERT INTO machines (factory_id, name, device_id, supabase_machine, temperature, vibration, current, profile)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      factoryId,
-      name,
-      matched ? String(matched.device_id) : deviceId,
-      matched ? matched.machine : name,
-      matched ? Number(matched.temperature || 0) : 0,
-      matched ? Number(matched.vibration || 0) : 0,
-      matched ? Number(matched.current || 0) : 0,
-      matched ? 'supabase' : 'awaiting'
-    );
+  const created = store.createMachine(factoryId, {
+    name,
+    deviceId: matched ? String(matched.device_id) : deviceId,
+    supabaseMachine: matched ? matched.machine : name,
+    temperature: matched ? Number(matched.temperature || 0) : 0,
+    vibration: matched ? Number(matched.vibration || 0) : 0,
+    current: matched ? Number(matched.current || 0) : 0,
+    profile: matched ? 'supabase' : 'awaiting',
+  });
 
-  const created = db.prepare('SELECT * FROM machines WHERE id = ?').get(Number(result.lastInsertRowid));
   res.status(201).json({ machine: formatMachine(created, matched) });
 });
 
 app.put('/api/machines/:id', requireAuth, (req, res) => {
   const machineId = Number(req.params.id);
-  const machine = db
-    .prepare(
-      `SELECT m.* FROM machines m
-       JOIN factories f ON f.id = m.factory_id
-       WHERE m.id = ? AND f.user_id = ?`
-    )
-    .get(machineId, req.user.id);
-
+  const machine = store.getMachine(machineId);
   if (!machine) {
     return res.status(404).json({ code: 'NOT_FOUND', message: 'Machine not found.' });
   }
@@ -640,38 +430,22 @@ app.put('/api/machines/:id', requireAuth, (req, res) => {
     return res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Machine name cannot be empty.' });
   }
 
-  db.prepare(
-    'UPDATE machines SET name = ?, device_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-  ).run(name, deviceId, machineId);
-
-  const updated = db.prepare('SELECT * FROM machines WHERE id = ?').get(machineId);
+  const updated = store.updateMachine(machineId, { name, deviceId });
   res.json({ machine: formatMachine(updated) });
 });
 
 app.delete('/api/machines/:id', requireAuth, (req, res) => {
   const machineId = Number(req.params.id);
-  const machine = db
-    .prepare(
-      `SELECT m.id FROM machines m
-       JOIN factories f ON f.id = m.factory_id
-       WHERE m.id = ? AND f.user_id = ?`
-    )
-    .get(machineId, req.user.id);
-
-  if (!machine) {
+  const removed = store.deleteMachine(machineId);
+  if (!removed) {
     return res.status(404).json({ code: 'NOT_FOUND', message: 'Machine not found.' });
   }
-
-  db.prepare('DELETE FROM machines WHERE id = ?').run(machineId);
   res.json({ ok: true });
 });
 
 app.post('/api/factories/:id/telemetry/tick', requireAuth, async (req, res) => {
   const factoryId = Number(req.params.id);
-  const factory = db
-    .prepare('SELECT * FROM factories WHERE id = ? AND user_id = ?')
-    .get(factoryId, req.user.id);
-
+  const factory = store.getFactory(factoryId);
   if (!factory) {
     return res.status(404).json({ code: 'NOT_FOUND', message: 'Factory not found.' });
   }
